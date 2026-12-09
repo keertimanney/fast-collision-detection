@@ -422,16 +422,23 @@ __device__ __forceinline__ bool anyEq4(uint4 v, uint32_t target) {
 }
 
 template <int TOP_K>
-__device__ __forceinline__ uint32_t bvh8WorstIdx(const float* d) {
+__device__ __forceinline__ uint32_t bvh8WorstIdx(const float* d, float& worst) {
     if constexpr (TOP_K == 4) {
-        const uint32_t w0 = (d[1] > d[0]) ? 1u : 0u;
-        const uint32_t w1 = (d[3] > d[2]) ? 3u : 2u;
-        return (d[w1] > d[w0]) ? w1 : w0;
+        const bool right0 = d[1] > d[0];
+        const bool right1 = d[3] > d[2];
+        const uint32_t w0 = right0 ? 1u : 0u;
+        const uint32_t w1 = right1 ? 3u : 2u;
+        const float v0 = right0 ? d[1] : d[0];
+        const float v1 = right1 ? d[3] : d[2];
+        const bool right = v1 > v0;
+        worst = right ? v1 : v0;
+        return right ? w1 : w0;
     } else {
         uint32_t w = 0u;
+        worst = d[0];
         #pragma unroll
         for (int i = 1; i < TOP_K; ++i) {
-            if (d[i] > d[w]) w = static_cast<uint32_t>(i);
+            if (d[i] > worst) { w = static_cast<uint32_t>(i); worst = d[i]; }
         }
         return w;
     }
@@ -457,6 +464,19 @@ __device__ __forceinline__ uint32_t bvh8TestChildren(
         if (__hle(d1, r2H)) mask |= (1u << (i * 2 + 1));
     }
     return mask;
+}
+
+// The implicit eight-way tree encodes the ancestor path in the node index.
+// Keep eight pending-sibling bits per level, and retain the original LIFO order.
+__device__ __forceinline__ void bvh8PopTrail(
+    unsigned long long& trail, uint32_t& level, uint32_t& index
+) {
+    const uint32_t nextLevel = static_cast<uint32_t>(__ffsll(trail) - 1) >> 3u;
+    const uint32_t siblings = static_cast<uint32_t>(trail >> (nextLevel * 8u)) & 0xFFu;
+    const uint32_t child = 31u - static_cast<uint32_t>(__clz(siblings));
+    trail &= ~(1ull << (nextLevel * 8u + child));
+    index = ((index >> (3u * (nextLevel - level))) & ~7u) | child;
+    level = nextLevel;
 }
 
 // ---------- Kernel 3: Fused 8-wide FP16 BVH8 VT + EE Traversal ----------
@@ -497,14 +517,12 @@ __global__ void bvh8_query_both_kernel(
     const uint32_t lid = threadIdx.x;
     const uint32_t tgSize = blockDim.x;
 
-    // An eight-level BVH8 can leave seven pending siblings at each internal level.
-    uint32_t stack[7 * (8 - 1)];
+    unsigned long long trail = 0ull;
     uint32_t topId[TOP_K];
     uint32_t topSlot[TOP_K];
     float topD2[TOP_K];
     uint32_t topCnt = 0u;
     uint32_t worstIdx = 0u;
-    int sp = 0;
 
     if (tgId < vtTgCount) {
         const uint32_t tid = tgId * tgSize + lid;
@@ -600,25 +618,21 @@ __global__ void bvh8_query_both_kernel(
                                 topD2[topCnt] = d2;
                                 ++topCnt;
                                 if (topCnt == static_cast<uint32_t>(TOP_K)) {
-                                    worstIdx = bvh8WorstIdx<TOP_K>(topD2);
-                                    r2 = topD2[worstIdx];
+                                    worstIdx = bvh8WorstIdx<TOP_K>(topD2, r2);
                                     r2H = roundUpHalf(r2 * 1.005f + 1.0e-6f);
                                 }
                             } else {
                                 topId[worstIdx] = fv.w;
                                 topSlot[worstIdx] = pBase + c;
                                 topD2[worstIdx] = d2;
-                                worstIdx = bvh8WorstIdx<TOP_K>(topD2);
-                                r2 = topD2[worstIdx];
+                                worstIdx = bvh8WorstIdx<TOP_K>(topD2, r2);
                                 r2H = roundUpHalf(r2 * 1.005f + 1.0e-6f);
                             }
                         }
                     }
                 }
-                if (sp > 0) {
-                    const uint32_t entry = stack[--sp];
-                    curLvl = entry >> 24u;
-                    curIdx = entry & 0x00FFFFFFu;
+                if (trail != 0ull) {
+                    bvh8PopTrail(trail, curLvl, curIdx);
                 } else {
                     hasNode = false;
                 }
@@ -629,19 +643,12 @@ __global__ void bvh8_query_both_kernel(
                     const uint32_t firstC = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
                     mask &= (mask - 1u);
                     if (mask != 0u) {
-                        const uint32_t cLvl = nextLvl << 24u;
-                        while (mask != 0u) {
-                            const uint32_t c = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
-                            mask &= (mask - 1u);
-                            stack[sp++] = cLvl | (cBase + c);
-                        }
+                        trail |= static_cast<unsigned long long>(mask) << (nextLvl * 8u);
                     }
                     curLvl = nextLvl;
                     curIdx = cBase + firstC;
-                } else if (sp > 0) {
-                    const uint32_t entry = stack[--sp];
-                    curLvl = entry >> 24u;
-                    curIdx = entry & 0x00FFFFFFu;
+                } else if (trail != 0ull) {
+                    bvh8PopTrail(trail, curLvl, curIdx);
                 } else {
                     hasNode = false;
                 }
@@ -763,25 +770,21 @@ __global__ void bvh8_query_both_kernel(
                                 topD2[topCnt] = d2;
                                 ++topCnt;
                                 if (topCnt == static_cast<uint32_t>(TOP_K)) {
-                                    worstIdx = bvh8WorstIdx<TOP_K>(topD2);
-                                    r2 = topD2[worstIdx];
+                                    worstIdx = bvh8WorstIdx<TOP_K>(topD2, r2);
                                     r2H = roundUpHalf(r2 * 1.005f + 1.0e-6f);
                                 }
                             } else {
                                 topId[worstIdx] = ov.z;
                                 topSlot[worstIdx] = pBase + c;
                                 topD2[worstIdx] = d2;
-                                worstIdx = bvh8WorstIdx<TOP_K>(topD2);
-                                r2 = topD2[worstIdx];
+                                worstIdx = bvh8WorstIdx<TOP_K>(topD2, r2);
                                 r2H = roundUpHalf(r2 * 1.005f + 1.0e-6f);
                             }
                         }
                     }
                 }
-                if (sp > 0) {
-                    const uint32_t entry = stack[--sp];
-                    curLvl = entry >> 24u;
-                    curIdx = entry & 0x00FFFFFFu;
+                if (trail != 0ull) {
+                    bvh8PopTrail(trail, curLvl, curIdx);
                 } else {
                     hasNode = false;
                 }
@@ -797,19 +800,12 @@ __global__ void bvh8_query_both_kernel(
                     const uint32_t firstC = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
                     mask &= (mask - 1u);
                     if (mask != 0u) {
-                        const uint32_t cLvl = nextLvl << 24u;
-                        while (mask != 0u) {
-                            const uint32_t c = static_cast<uint32_t>(__ffs(static_cast<int>(mask)) - 1);
-                            mask &= (mask - 1u);
-                            stack[sp++] = cLvl | (cBase + c);
-                        }
+                        trail |= static_cast<unsigned long long>(mask) << (nextLvl * 8u);
                     }
                     curLvl = nextLvl;
                     curIdx = cBase + firstC;
-                } else if (sp > 0) {
-                    const uint32_t entry = stack[--sp];
-                    curLvl = entry >> 24u;
-                    curIdx = entry & 0x00FFFFFFu;
+                } else if (trail != 0ull) {
+                    bvh8PopTrail(trail, curLvl, curIdx);
                 } else {
                     hasNode = false;
                 }

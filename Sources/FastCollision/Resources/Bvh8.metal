@@ -782,14 +782,23 @@ inline half3 bvh4RoundUpHalf3(float3 v) {
 #define BVH8_SWEPT 0
 #endif
 
-inline uint bvh8WorstIdx(thread const float* d) {
+inline uint bvh8WorstIdx(thread const float* d, thread float& worst) {
 #if BVH8_TOP_K == 4
-    uint w0 = (d[1] > d[0]) ? 1u : 0u;
-    uint w1 = (d[3] > d[2]) ? 3u : 2u;
-    return (d[w1] > d[w0]) ? w1 : w0;
+    bool right0 = d[1] > d[0];
+    bool right1 = d[3] > d[2];
+    uint w0 = right0 ? 1u : 0u;
+    uint w1 = right1 ? 3u : 2u;
+    float v0 = right0 ? d[1] : d[0];
+    float v1 = right1 ? d[3] : d[2];
+    bool right = v1 > v0;
+    worst = right ? v1 : v0;
+    return right ? w1 : w0;
 #else
     uint w = 0u;
-    for (uint i = 1u; i < BVH8_TOP_K; i++) { w = (d[i] > d[w]) ? i : w; }
+    worst = d[0];
+    for (uint i = 1u; i < BVH8_TOP_K; i++) {
+        if (d[i] > worst) { w = i; worst = d[i]; }
+    }
     return w;
 #endif
 }
@@ -1203,6 +1212,17 @@ inline float bvh8WarmRadiusSq(float worst) {
     return max(as_type<float>(as_type<uint>(worst) + 1u), 0x1p-126f);
 }
 
+// Match the original stack's sibling order while keeping one byte per level.
+// The implicit eight-way tree stores the ancestor path in the node index.
+inline void bvh8PopTrail(thread ulong& trail, thread uint& level, thread uint& index) {
+    uint nextLevel = uint(ctz(trail)) >> 3u;
+    uint siblings = uint(trail >> (nextLevel * 8u)) & 0xFFu;
+    uint child = 31u - clz(siblings);
+    trail &= ~(1ul << (nextLevel * 8u + child));
+    index = ((index >> (3u * (nextLevel - level))) & ~7u) | child;
+    level = nextLevel;
+}
+
 template<bool filterWide, bool localEdges = false>
 inline void bvh8QueryBoth(
     constant Bvh8Params& faceU,
@@ -1229,14 +1249,12 @@ inline void bvh8QueryBoth(
     uint tgSize, float3 origin = float3(0.0f)
 ) {
     constexpr uint TOP_K = BVH8_TOP_K;
-    // An eight-level BVH8 can leave seven pending siblings at each internal level.
-    uint stack[7 * (8 - 1)];
+    ulong trail = 0ul;
     uint topId[TOP_K];
     uint topSlot[TOP_K];
     float topD2[TOP_K];
     uint topCnt = 0u;
     uint worstIdx = 0u;
-    int sp = 0;
 
     if (!localEdges && tgId < vtTgCount) {
         uint tid = tgId * tgSize + lid;
@@ -1326,8 +1344,7 @@ inline void bvh8QueryBoth(
                                 topD2[topCnt] = d2;
                                 topCnt++;
                                 if (topCnt == TOP_K) {
-                                    worstIdx = bvh8WorstIdx(topD2);
-                                    r2 = topD2[worstIdx];
+                                    worstIdx = bvh8WorstIdx(topD2, r2);
                                     r2H = half(r2 * 1.005f + 1.0e-6f);
                                     if (filterWide) wideQuery = bvh8WideQuery(p, p, sqrt(r2));
                                 }
@@ -1335,18 +1352,15 @@ inline void bvh8QueryBoth(
                                 topId[worstIdx] = fv.w;
                                 topSlot[worstIdx] = pBase + c;
                                 topD2[worstIdx] = d2;
-                                worstIdx = bvh8WorstIdx(topD2);
-                                r2 = topD2[worstIdx];
+                                worstIdx = bvh8WorstIdx(topD2, r2);
                                 r2H = half(r2 * 1.005f + 1.0e-6f);
                                 if (filterWide) wideQuery = bvh8WideQuery(p, p, sqrt(r2));
                             }
                         }
                     }
                 }
-                if (sp > 0) {
-                    uint entry = stack[--sp];
-                    curLvl = entry >> 24u;
-                    curIdx = entry & 0x00FFFFFFu;
+                if (trail != 0ul) {
+                    bvh8PopTrail(trail, curLvl, curIdx);
                 } else {
                     hasNode = false;
                 }
@@ -1358,19 +1372,12 @@ inline void bvh8QueryBoth(
                     uint cBase = curIdx << 3u;
                     uint firstC = bvh8TakeFirstChild<filterWide>(mask, original);
                     if (mask != 0u) {
-                        uint cLvl = nextLvl << 24u;
-                        while (mask != 0u) {
-                            uint c = ctz(mask);
-                            mask &= (mask - 1u);
-                            stack[sp++] = cLvl | (cBase + c);
-                        }
+                        trail |= ulong(mask) << (nextLvl * 8u);
                     }
                     curLvl = nextLvl;
                     curIdx = cBase + firstC;
-                } else if (sp > 0) {
-                    uint entry = stack[--sp];
-                    curLvl = entry >> 24u;
-                    curIdx = entry & 0x00FFFFFFu;
+                } else if (trail != 0ul) {
+                    bvh8PopTrail(trail, curLvl, curIdx);
                 } else {
                     hasNode = false;
                 }
@@ -1489,8 +1496,7 @@ inline void bvh8QueryBoth(
                                 topD2[topCnt] = d2;
                                 topCnt++;
                                 if (topCnt == TOP_K) {
-                                    worstIdx = bvh8WorstIdx(topD2);
-                                    r2 = topD2[worstIdx];
+                                    worstIdx = bvh8WorstIdx(topD2, r2);
                                     r2H = half(r2 * 1.005f + 1.0e-6f);
                                     if (filterWide) wideQuery = bvh8WideQuery(min(p0, p1), max(p0, p1), sqrt(r2));
                                 }
@@ -1498,18 +1504,15 @@ inline void bvh8QueryBoth(
                                 topId[worstIdx] = ov.z;
                                 topSlot[worstIdx] = pBase + c;
                                 topD2[worstIdx] = d2;
-                                worstIdx = bvh8WorstIdx(topD2);
-                                r2 = topD2[worstIdx];
+                                worstIdx = bvh8WorstIdx(topD2, r2);
                                 r2H = half(r2 * 1.005f + 1.0e-6f);
                                 if (filterWide) wideQuery = bvh8WideQuery(min(p0, p1), max(p0, p1), sqrt(r2));
                             }
                         }
                     }
                 }
-                if (sp > 0) {
-                    uint entry = stack[--sp];
-                    curLvl = entry >> 24u;
-                    curIdx = entry & 0x00FFFFFFu;
+                if (trail != 0ul) {
+                    bvh8PopTrail(trail, curLvl, curIdx);
                 } else {
                     hasNode = false;
                 }
@@ -1541,19 +1544,12 @@ inline void bvh8QueryBoth(
                     uint nextLvl = curLvl - 1u;
                     uint firstC = bvh8TakeFirstChild<true>(mask, original);
                     if (mask != 0u) {
-                        uint cLvl = nextLvl << 24u;
-                        while (mask != 0u) {
-                            uint c = ctz(mask);
-                            mask &= (mask - 1u);
-                            stack[sp++] = cLvl | (cBase + c);
-                        }
+                        trail |= ulong(mask) << (nextLvl * 8u);
                     }
                     curLvl = nextLvl;
                     curIdx = cBase + firstC;
-                } else if (sp > 0) {
-                    uint entry = stack[--sp];
-                    curLvl = entry >> 24u;
-                    curIdx = entry & 0x00FFFFFFu;
+                } else if (trail != 0ul) {
+                    bvh8PopTrail(trail, curLvl, curIdx);
                 } else {
                     hasNode = false;
                 }
