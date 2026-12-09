@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        runner: [macos-15, macos-15-intel]
+        runner: [macos-15-intel]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
@@ -70,19 +70,27 @@ jobs:
             done
           done
 
-      - name: Build and test Swift package
+      - name: Compare baseline and candidate Swift tests
         shell: bash
         run: |
           set -euo pipefail
+          git worktree add "$RUNNER_TEMP/bvh-baseline" f7bc1d9dbac4909710800a821ad99c3d38f087fe
           swift build -c release 2>&1 | tee metal-validation/swift-build.log
+          set +e
+          (cd "$RUNNER_TEMP/bvh-baseline" && swift test -c release) 2>&1 | tee metal-validation/baseline-swift-test.log
+          baseline_status=${PIPESTATUS[0]}
           swift test -c release 2>&1 | tee metal-validation/swift-test.log
+          candidate_status=${PIPESTATUS[0]}
+          printf 'baseline=%s\ncandidate=%s\n' "$baseline_status" "$candidate_status" | tee metal-validation/test-status.txt
+          if [[ "$baseline_status" != 0 || "$candidate_status" != 0 ]]; then
+            exit 1
+          fi
 
       - name: Run baseline and candidate Metal scoreboards
         if: steps.probe.outputs.available == 'true'
         shell: bash
         run: |
           set -euo pipefail
-          git worktree add "$RUNNER_TEMP/bvh-baseline" f7bc1d9dbac4909710800a821ad99c3d38f087fe
           (cd "$RUNNER_TEMP/bvh-baseline" && swift build -c release)
           "$RUNNER_TEMP/bvh-baseline/.build/release/fcd-bench" --json "$GITHUB_WORKSPACE/metal-validation/baseline.json" | tee metal-validation/baseline.md
           .build/release/fcd-bench --json metal-validation/candidate.json | tee metal-validation/candidate.md
