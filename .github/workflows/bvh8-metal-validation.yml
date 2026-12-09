@@ -9,7 +9,11 @@ permissions:
 
 jobs:
   metal:
-    runs-on: macos-15
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-15, macos-15-intel]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 30
     env:
       DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
@@ -87,6 +91,6 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: bvh8-metal-validation
+          name: bvh8-metal-validation-${{ matrix.runner }}
           path: metal-validation/
           retention-days: 14
