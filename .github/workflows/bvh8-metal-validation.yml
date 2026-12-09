@@ -1,0 +1,92 @@
+name: BVH8 Metal validation
+
+on:
+  push:
+    branches: [ci/bvh8-metal-validation]
+
+permissions:
+  contents: read
+
+jobs:
+  metal:
+    runs-on: macos-15
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Record toolchain and Metal device availability
+        id: probe
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p metal-validation
+          xcodebuild -version | tee metal-validation/xcode.txt
+          xcrun -sdk macosx -f metal
+          cat > "$RUNNER_TEMP/metal_probe.swift" <<'SWIFT'
+          import Metal
+          print("device_count=\(MTLCopyAllDevices().count)")
+          if let device = MTLCreateSystemDefaultDevice() {
+              print("available=true")
+              print("name=\(device.name)")
+              print("unified_memory=\(device.hasUnifiedMemory)")
+              print("supports_apple7=\(device.supportsFamily(.apple7))")
+          } else {
+              print("available=false")
+          }
+          SWIFT
+          xcrun swift "$RUNNER_TEMP/metal_probe.swift" | tee metal-validation/device.txt
+          if grep -q '^available=true$' metal-validation/device.txt; then
+            echo 'available=true' >> "$GITHUB_OUTPUT"
+          else
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+            echo 'No Metal device: runtime checks cannot run on this runner.' >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - name: Compile all baseline and candidate BVH shader variants
+        shell: bash
+        run: |
+          set -euo pipefail
+          git show f7bc1d9dbac4909710800a821ad99c3d38f087fe:Sources/FastCollision/Resources/Bvh8.metal > "$RUNNER_TEMP/Bvh8-baseline.metal"
+          for version in baseline candidate; do
+            shader="$RUNNER_TEMP/Bvh8-baseline.metal"
+            if [[ "$version" == candidate ]]; then
+              shader=Sources/FastCollision/Resources/Bvh8.metal
+            fi
+            for k in 4 8 12 16; do
+              for swept in 0 1; do
+                name="$version-k$k-swept$swept"
+                xcrun -sdk macosx metal -std=metal3.0 -DBVH8_TOP_K="$k" -DBVH8_SWEPT="$swept" -c "$shader" -o "$RUNNER_TEMP/$name.air" 2>&1 | tee "metal-validation/$name.log"
+                xcrun -sdk macosx metallib "$RUNNER_TEMP/$name.air" -o "$RUNNER_TEMP/$name.metallib"
+                echo "$name PASS" | tee -a metal-validation/compile-results.txt
+              done
+            done
+          done
+
+      - name: Build and test Swift package
+        shell: bash
+        run: |
+          set -euo pipefail
+          swift build -c release 2>&1 | tee metal-validation/swift-build.log
+          swift test -c release 2>&1 | tee metal-validation/swift-test.log
+
+      - name: Run baseline and candidate Metal scoreboards
+        if: steps.probe.outputs.available == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          git worktree add "$RUNNER_TEMP/bvh-baseline" f7bc1d9dbac4909710800a821ad99c3d38f087fe
+          (cd "$RUNNER_TEMP/bvh-baseline" && swift build -c release)
+          "$RUNNER_TEMP/bvh-baseline/.build/release/fcd-bench" --json "$GITHUB_WORKSPACE/metal-validation/baseline.json" | tee metal-validation/baseline.md
+          .build/release/fcd-bench --json metal-validation/candidate.json | tee metal-validation/candidate.md
+
+      - name: Upload validation evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: bvh8-metal-validation
+          path: metal-validation/
+          retention-days: 14
