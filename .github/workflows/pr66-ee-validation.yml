@@ -1,4 +1,4 @@
-name: PR66 edge staging validation (macOS 26)
+name: PR66 edge staging validation (Intel Mac)
 
 on:
   push:
@@ -9,7 +9,7 @@ permissions:
 
 jobs:
   build-and-check:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
@@ -19,13 +19,17 @@ jobs:
       - name: Build SwiftPM targets (FastCollisionCore, FastCollision, FastCollisionC, fcd-bench)
         run: swift build -c release
 
-      - name: Run SwiftPM tests (OracleTests + FastCollisionTests)
-        run: swift test
-
-      - name: Run unchanged PR66 Swift tests on the same runner
+      - name: Compare unchanged PR66 and candidate Swift tests
+        shell: bash
         run: |
           git worktree add "$RUNNER_TEMP/pr66-baseline" 8941322d212dab2ae725754cc87232d44d388782
-          (cd "$RUNNER_TEMP/pr66-baseline" && swift test)
+          set +e
+          (cd "$RUNNER_TEMP/pr66-baseline" && swift test) 2>&1 | tee /tmp/pr66-baseline-swift-test.log
+          baseline_status=${PIPESTATUS[0]}
+          swift test 2>&1 | tee /tmp/pr66-candidate-swift-test.log
+          candidate_status=${PIPESTATUS[0]}
+          printf 'baseline=%s\ncandidate=%s\n' "$baseline_status" "$candidate_status"
+          if [[ "$baseline_status" != 0 || "$candidate_status" != 0 ]]; then exit 1; fi
 
       - name: Check C headers compile cleanly
         run: |
@@ -53,6 +57,7 @@ jobs:
           fi
 
       - name: Compile every staged BVH Top-K and swept configuration
+        if: always()
         run: |
           for k in 4 8 12 16; do
             for swept in 0 1; do
