@@ -215,9 +215,10 @@ configuration we recommend.
   \caption{NeDO two-layers closed loop (H100, 4{,}040 steps): independent runs with any cloth--cloth crossing,
   the worst run's maximum crossing count, and median detector time per step. $^\dagger$One further run aborted after the cloth blew up.}
   \label{tab:nedo-closedloop}
-  \begin{tabular}{lrrr}
+  \setlength{\tabcolsep}{4pt}
+  \begin{tabular}{@{}lrrr@{}}
     \toprule
-    \textbf{Detector (slots)} & \textbf{Runs crossing} & \textbf{Worst run} & \textbf{Detect ms/step} \\
+    \textbf{Detector (slots)} & \textbf{Runs crossing} & \textbf{Worst run} & \textbf{ms/step} \\
     \midrule
     NeDO grid (all pairs) & 0 / 60 & 0 & --- \\
     BVH8 exact (16) & 0 / 60 & 0 & 0.52 \\
