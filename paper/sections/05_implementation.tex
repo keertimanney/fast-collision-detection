@@ -3,6 +3,12 @@
 
 We implement two discovery-structure instantiations of \STNC{} alongside an exact FP16 BVH8 reference (\code{bvh8}), sharing a common C++17 topology core (\code{core/}) and cross-backend GPU math header (\code{fcd\_gpu\_common.h}) across Apple Metal, NVIDIA CUDA, pure NVIDIA Warp, and Vulkan.
 
+% Implementation provenance: PR #20 (jmqd), PRs #59 and #66 (Keerti Manney).
+\paragraph{Exact BVH8 reference.}
+In the Metal and CUDA implementations, each query packs its pending children into a 64-bit trail with an eight-bit mask per level. The implicit layout of the tree lets the query recover pending node indices from the current index and these masks.
+For EE queries, we adapt the staged traversal of \citet{aila2009understanding}. Lanes that reach a leaf wait while the remaining lanes finish descending. The group then evaluates leaf distances and updates the per-query Top-$K$ lists.
+On CUDA, the \code{\_\_grid\_constant\_\_} qualifier keeps read-only query parameters in grid parameter storage on supported devices, avoiding the per-thread copies otherwise generated for dynamic indexing of level offsets.
+
 \paragraph{\STNCHash{} (code backend \code{st-knn}).}
 Maintains per-primitive persistent Top-4 caches (\code{StKnn.metal}, \code{st\_knn.cu}, \code{fast\_collision\_warp.py}).
 Combines Graph-JFA neighbor propagation, an amortized face-only lossy rotating hash with deterministic reservoir overflow and surface-column wide-face filing (zero edge hash: EE derives candidates from endpoint VT faces, interior midpoint/quarter probes, and a crowded-bucket wide midpoint scan), double-buffered hash counts, bidirectional reverse feedback, and a $K-1$ best-first Wing Frontier.
@@ -12,7 +18,13 @@ A single bitflag (\code{fastBudget}) specializes Tier~3 with zero ABI break.
 \paragraph{\STNCMeshlet{} (code backend \code{meshlet-knn}).}
 Groups primitives into spatially coherent $\le 32\text{F}/\le 32\text{V}$ meshlets (\code{MeshletKnn.metal}, \code{meshlet\_knn.cu}, \code{meshlet\_knn\_warp.py}).
 Runs exact 2-level FP16 \code{SuperBox32}/\code{MeshletBox32} broadphase discovery every $s=6$ substeps (or on a $0.45r$ GPU CFL trigger), and ultra-cheap Top-4 temporal re-verification in between.
-Compile-time \code{meshletHighRecall} adds reverse hints, 8-neighbor SoA edge Graph-JFA, and opposite-crease seeds for Tier~2 without regressing Tier~3.
+The high-recall configuration (\code{meshletHighRecall}) uses 8-neighbor SoA edge Graph-JFA and opposite-crease seeds.
+
+% Implementation provenance: PR #78 (Varshith S Reddy), PR #92 (Keerti Manney).
+\paragraph{CUDA meshlet fast path.}
+The CUDA fast configuration selects specialized discovery and reuse kernels when all query vertices are mesh vertices.
+Each edge has four 32-bit reverse-hint slots. In fast mode, a writer maps its reordered edge index to a key using a reversible encoding whose bit rotation cycles every 32 substeps. An \code{atomicMin} update selects the smallest key offered to the slot.
+For a fixed set of keys, the selected hint is independent of writer arrival order. At the next substep, the target edge decodes the key using the previous substep index and considers the decoded edge among the candidates in $R_{t-1}(q)$.
 
 \begin{table*}[t]
   \centering
