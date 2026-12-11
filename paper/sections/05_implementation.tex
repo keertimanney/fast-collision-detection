@@ -10,7 +10,8 @@ For EE queries, we adapt the staged traversal of \citet{aila2009understanding}. 
 On CUDA, the \code{\_\_grid\_constant\_\_} qualifier keeps read-only query parameters in grid parameter storage on supported devices, avoiding the per-thread copies otherwise generated for dynamic indexing of level offsets.
 
 \paragraph{\STNCHash{} (code backend \code{st-knn}).}
-Maintains per-primitive persistent Top-4 caches (\code{StKnn.metal}, \code{st\_knn.cu}, \code{fast\_collision\_warp.py}).
+Maintains a persistent Top-4 cache per primitive.
+The Metal, CUDA, and Warp implementations are in \code{StKnn.metal}, \code{st\_knn.cu}, and \code{fast\_collision\_warp.py}, respectively.
 Combines Graph-JFA neighbor propagation, an amortized face-only lossy rotating hash with deterministic reservoir overflow and surface-column wide-face filing (zero edge hash: EE derives candidates from endpoint VT faces, interior midpoint/quarter probes, and a crowded-bucket wide midpoint scan), double-buffered hash counts, bidirectional reverse feedback, and a $K-1$ best-first Wing Frontier.
 Wide-face filing follows the dominant-axis column traversal of conservative surface voxelization~\cite{schwarz2010voxelization}: one column of cells per cell of the face's projection along its normal's dominant axis, a conservative 2D overlap test per column, and the depth range its plane crosses there; we omit the two remaining projection tests, so the filed set is a slight superset.
 A single bitflag (\code{fastBudget}) specializes Tier~3 with zero ABI break.
